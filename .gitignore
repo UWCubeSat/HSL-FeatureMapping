@@ -4,3 +4,6 @@ raw_export/
 test_export/
 *.zip
 __pycache__/
+.ipynb_checkpoints/
+.vscode/
+.venv/
