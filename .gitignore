@@ -4,3 +4,16 @@ raw_export/
 test_export/
 *.zip
 __pycache__/
+.coverage*
+.coverage.*
+htmlcov/
+.venv/
+.python-runtime/
+/v1/
+/v2/
+experimentation/data/
+experimentation/products/
+experimentation/results/
+experimentation/cloud_cases/
+experimentation/cloud_search_cache/
+AGENTS.md

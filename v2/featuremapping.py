@@ -1,11 +1,11 @@
 """Shared code for the HSL feature-mapping notebooks.
 
 Holds everything that doesn't print results: the camera model, frame geometry, the reference-database
-layout, Earth Engine imagery, query-photo rendering, and the matching helpers. The notebooks use it like this:
+layout, Earth Engine imagery, query-photo rendering, and the matching helpers. The notebooks use it like this from the repository root:
 
-    import featuremapping as fm
+    import v2.featuremapping as fm
     fm.use_mode("mini")            # or "full"
-    from featuremapping import *   # bring the constants and helpers into the notebook
+    from v2.featuremapping import *   # bring the constants and helpers into the notebook
 
 The notebooks' Mode cell reloads this file, so after editing it rerun that cell and the cells below it.
 """
@@ -19,13 +19,16 @@ from functools import lru_cache
 from glob import glob
 
 import cv2
-import ee
 import numpy as np
 import pandas as pd
 from PIL import Image
-from global_land_mask import globe
 from pyproj import CRS, Transformer
 from scipy.spatial import cKDTree
+
+try:
+    import ee
+except ModuleNotFoundError:
+    ee = None
 
 PROJECT = "featuremappingdataset"               # Google Earth Engine cloud project
 
@@ -359,6 +362,10 @@ def frames_containing(flat, flon, gsd, lat, lon, margin=0.98, chunk=200_000):
 
 def land_points():
     """Evenly spaced land points (every COVERAGE_SAMPLE_KM) inside REF_REGION, used to place and check frames."""
+    try:
+        from global_land_mask import globe
+    except ModuleNotFoundError as exc:
+        raise RuntimeError("Install global-land-mask to generate the global reference-frame layout") from exc
     lat, lon = fibonacci_points(COVERAGE_SAMPLE_KM)
     keep = in_region(lat, lon)
     lat, lon = lat[keep], lon[keep]
@@ -409,6 +416,7 @@ def build_tiles(lens, lat, lon):
 # Earth Engine imagery
 # =====================================================================================================
 S2 = "COPERNICUS/S2_SR_HARMONIZED"
+S2_CLOUD_PROBABILITY = "COPERNICUS/S2_CLOUD_PROBABILITY"
 LANDSAT = ["LANDSAT/LC08/C02/T1_L2", "LANDSAT/LC08/C02/T2_L2", "LANDSAT/LC09/C02/T1_L2", "LANDSAT/LC09/C02/T2_L2"]
 LANDSAT_FILL_LAT = 55                            # Sentinel-2 thins out poleward of this; Tier 2 covers Antarctica to ~82 S
 MODIS = "MODIS/061/MOD09A1"                      # 500 m; fills open ocean and the area near the South Pole
@@ -421,6 +429,13 @@ LAND_COVER = {10: "tree cover", 20: "shrubland", 30: "grassland", 40: "cropland"
 
 def init_earth_engine():
     # the high-volume endpoint is Google's recommendation for many parallel computePixels requests
+    global ee
+    if ee is None:
+        try:
+            import ee as earth_engine
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("Install earthengine-api to download imagery") from exc
+        ee = earth_engine
     ee.Initialize(project=PROJECT, opt_url="https://earthengine-highvolume.googleapis.com")
     ee.data.setDeadline(EE_DEADLINE_S * 1000)     # a stalled request fails after this long and is retried
 
@@ -480,6 +495,139 @@ def frame_image(region, start, end, lat):
     scl = composite(col.select("SCL"), ("SCL",), "mode").unmask(0).toUint8().rename("SCL")
     valid = hires.select("B4").mask().gt(0).unmask(0).toUint8().rename("valid")      # 1 where Sentinel-2/Landsat exist
     return rgb.addBands(scl).addBands(valid)
+
+def real_cloud_query(q, probability_threshold=65, min_cloud_fraction=0.01,
+                     min_coverage_fraction=0.9, stats_scale_m=500):
+    """Render a nearest-observation Sentinel-2 mosaic with real clouds over a query footprint.
+
+    Cloud/coverage fractions use stats_scale_m. Returns (image_data, None) on success or
+    (None, skip_reason) when no suitable acquisition exists.
+    """
+    edge_x = np.linspace(-0.5, W - 0.5, 17)
+    edge_y = np.linspace(-0.5, H - 0.5, 17)
+    perimeter = np.vstack([
+        np.c_[edge_x, np.full_like(edge_x, -0.5)],
+        np.c_[np.full_like(edge_y[1:], W - 0.5), edge_y[1:]],
+        np.c_[edge_x[-2::-1], np.full_like(edge_x[-2::-1], H - 0.5)],
+        np.c_[np.full_like(edge_y[-2:0:-1], -0.5), edge_y[-2:0:-1]],
+    ])
+    lat, lon = pix_to_geo(q, perimeter)
+    aoi = ee.Geometry.Polygon(
+        [np.c_[lon, lat].tolist()], proj="EPSG:4326", geodesic=False)
+
+    start, end = SEASONS[q["season"]]
+    capture_time = datetime.fromisoformat(q["capture_time"].replace("Z", "+00:00"))
+    if capture_time.tzinfo is None:
+        capture_time = capture_time.replace(tzinfo=timezone.utc)
+    else:
+        capture_time = capture_time.astimezone(timezone.utc)
+    target_time_ms = int(capture_time.timestamp() * 1000)
+    season_start = datetime.fromisoformat(start).replace(tzinfo=timezone.utc)
+    season_end = datetime.fromisoformat(end).replace(tzinfo=timezone.utc)
+
+    sr = (ee.ImageCollection(S2).filterBounds(aoi).filterDate(start, end)
+          .filter(ee.Filter.notNull(["DATATAKE_IDENTIFIER"])))
+    if ee_call(sr.size().getInfo) == 0:
+        return None, "no_s2_scene"
+
+    cloud_prob = (ee.ImageCollection(S2_CLOUD_PROBABILITY)
+                  .filterBounds(aoi).filterDate(start, end))
+    joined = ee.ImageCollection(ee.Join.saveFirst("cloud_probability").apply(
+        primary=sr,
+        secondary=cloud_prob,
+        condition=ee.Filter.equals(
+            leftField="system:index", rightField="system:index")))
+    joined = joined.filter(ee.Filter.notNull(["cloud_probability", "DATATAKE_IDENTIFIER"]))
+    if ee_call(joined.size().getInfo) == 0:
+        return None, "no_cloud_probability_match"
+
+    footprint = ee.Image.constant(1).clip(aoi).rename("footprint")
+    selected = None
+    coverage_fraction = cloud_fraction = cloud_covered_fraction = 0.0
+    for radius_days in (3, 7, 14, 30, 60, None):
+        if radius_days is None:
+            windowed = joined
+        else:
+            window_start = max(season_start, capture_time - timedelta(days=radius_days))
+            window_end = min(season_end, capture_time + timedelta(days=radius_days))
+            windowed = joined.filterDate(window_start.isoformat(), window_end.isoformat())
+        if ee_call(windowed.size().getInfo) == 0:
+            continue
+
+        datatakes = windowed.aggregate_array("DATATAKE_IDENTIFIER").distinct()
+
+        def add_temporal_quality(datatake_id):
+            granules = windowed.filter(ee.Filter.eq("DATATAKE_IDENTIFIER", datatake_id))
+            image = granules.mosaic().select(["B4", "B3", "B2"])
+            probability = ee.ImageCollection(
+                granules.map(lambda granule: ee.Image(granule.get("cloud_probability")))
+            ).mosaic().select("probability")
+            image = image.addBands(probability)
+            valid = image.select("B4").mask().And(probability.mask())
+            image = image.updateMask(valid)
+            scene_time_ms = ee.Number(granules.aggregate_min("system:time_start"))
+            quality = image.select("B4").multiply(0).subtract(
+                scene_time_ms.subtract(target_time_ms).abs()
+            ).rename("quality")
+            source_time = image.select("B4").multiply(0).add(scene_time_ms).rename("source_time_ms")
+            return image.addBands(quality).addBands(source_time).cast(
+                {"quality": "float", "source_time_ms": "double"}).set(
+                    "DATATAKE_IDENTIFIER", datatake_id)
+
+        candidate = ee.ImageCollection.fromImages(
+            datatakes.map(add_temporal_quality)
+        ).qualityMosaic("quality")
+        probability = candidate.select("probability")
+        cloud = probability.gte(probability_threshold).unmask(0, False).rename("cloud")
+        covered = probability.mask().gt(0).unmask(0, False).rename("covered")
+        counts = cloud.addBands(covered).addBands(footprint).reduceRegion(
+            reducer=ee.Reducer.sum(), geometry=aoi, scale=stats_scale_m,
+            bestEffort=True, maxPixels=1e9)
+        counts = ee_call(counts.getInfo)
+        footprint_count = float(counts["footprint"])
+        cloud_count = float(counts["cloud"])
+        covered_count = float(counts["covered"])
+        coverage_fraction = covered_count / footprint_count
+        cloud_fraction = cloud_count / footprint_count
+        cloud_covered_fraction = cloud_count / max(covered_count, 1)
+        if coverage_fraction >= min_coverage_fraction and cloud_fraction >= min_cloud_fraction:
+            selected = candidate
+            break
+
+    if selected is None:
+        if coverage_fraction <= 0:
+            return None, "no_cloud_probability_coverage"
+        if coverage_fraction < min_coverage_fraction:
+            return None, "insufficient_scene_coverage"
+        return None, "below_cloud_threshold"
+
+    date_range = selected.select("source_time_ms").reduceRegion(
+        reducer=ee.Reducer.minMax(), geometry=aoi, scale=stats_scale_m,
+        bestEffort=True, maxPixels=1e9)
+    date_range = ee_call(date_range.getInfo)
+    source_start = datetime.fromtimestamp(
+        float(date_range["source_time_ms_min"]) / 1000, tz=timezone.utc).isoformat()
+    source_end = datetime.fromtimestamp(
+        float(date_range["source_time_ms_max"]) / 1000, tz=timezone.utc).isoformat()
+    cloud_covered_fraction = cloud_count / max(covered_count, 1)
+
+    rgb = selected.select(["B4", "B3", "B2"]).visualize(
+        bands=["B4", "B3", "B2"], min=0, max=10000, gamma=2.2)
+    valid = selected.select("B4").mask().gt(0).unmask(0).toUint8().rename("valid")
+    _, camera = render_camera(q, rgb.addBands(valid), bytes_per_px=4)
+    photo = finish_photo(rgb_of(camera), q["lens"], zlib.crc32(q["query_id"].encode()))
+    photo_valid = ((camera["valid"] > 0) * 255).astype(np.uint8)
+
+    return {
+        "photo": photo,
+        "valid": photo_valid,
+        "scene_id": "nearest-per-pixel-mosaic",
+        "scene_time_start": source_start,
+        "scene_time_end": source_end,
+        "cloud_fraction": cloud_fraction,
+        "cloud_covered_fraction": cloud_covered_fraction,
+        "coverage_fraction": coverage_fraction,
+    }, None
 
 def night_image(start, end):
     """VIIRS Day/Night Band radiance (nW/cm^2/sr), median of the season's monthly composites."""
@@ -841,42 +989,6 @@ def download_query(q):
             photo = finish_photo(rgb, meta["lens"], seed)
     meta["land_cover"] = land_cover(meta, seed)
     save_frame(os.path.join(QUERY_DIR, meta["lens"]), meta["query_id"], photo, valid, meta)
-
-# ---------- synthetic clouds ----------
-# The downloaded imagery is cloud-masked, so clouds are added afterwards to measure how matching degrades.
-# A cloud field is fractal noise (several scales of smoothed random noise), thresholded so `cover` of the
-# photo is cloud, with soft edges and a shadow offset from each cloud. The camera doesn't know where the
-# clouds are, so the photo's valid mask is left unchanged: clouds hide the ground and add false features.
-CLOUD_SHADOW_PX = (25, 18)     # shadow offset in pixels (depends on cloud height and sun angle)
-
-def cloud_field(shape, seed, octaves=6):
-    """Fractal noise in [0, 1] with large, cloud-like blobs."""
-    rng = np.random.default_rng(seed)
-    h, w = shape
-    field = np.zeros(shape, np.float32)
-    for o in range(octaves):
-        cells = 2 ** (o + 2)                                   # 4, 8, 16, ... cells across the image
-        small = rng.random((max(2, cells * h // w), cells)).astype(np.float32)
-        field += cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC) * 0.55 ** o
-    field -= field.min()
-    return field / field.max()
-
-def add_clouds(photo, cover, seed=0, softness=0.04, scale=4):
-    """The photo with `cover` (0-1) of it hidden by clouds and their shadows."""
-    if cover <= 0:
-        return photo.copy()
-    h, w = photo.shape[:2]
-    small = (h // scale, w // scale)                           # clouds are smooth, so build them small
-    field = cloud_field(small, seed)
-    t = np.quantile(field, 1 - cover)                          # threshold giving the requested cover
-    alpha = np.clip((field - t) / softness + 0.5, 0, 1)        # soft cloud edges
-    texture = 0.85 + 0.15 * cloud_field(small, seed + 1, 4)    # brighter tops, greyer bases
-    shadow = np.roll(alpha, (CLOUD_SHADOW_PX[0] // scale, CLOUD_SHADOW_PX[1] // scale), axis=(0, 1))
-    alpha, texture, shadow = (cv2.resize(a, (w, h), interpolation=cv2.INTER_LINEAR) for a in (alpha, texture, shadow))
-    out = photo.astype(np.float32) * (1 - 0.55 * shadow)[..., None]     # shadows darken the ground
-    cloud = (245 * texture)[..., None] * np.array([1.0, 1.0, 1.02], np.float32)
-    out = out * (1 - alpha[..., None]) + cloud * alpha[..., None]
-    return np.clip(out, 0, 255).astype(np.uint8)
 
 # =====================================================================================================
 # Matching and locating
